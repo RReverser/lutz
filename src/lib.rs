@@ -12,6 +12,52 @@ pub trait Image {
 
     /// Is this pixel considered set or empty.
     fn has_pixel(&self, x: u32, y: u32) -> bool;
+
+    /// The first column from `x` on of the row `y` that has a pixel, or the width if there is none.
+    ///
+    /// The scan jumps over the empty pixels before it, so an image that holds its rows in memory can find
+    /// it many pixels at a time, for example with [`first_above`]. The default asks [`Self::has_pixel`] for one
+    /// pixel after another.
+    fn next_pixel(&self, x: u32, y: u32) -> u32 {
+        (x..self.width())
+            .find(|&x| self.has_pixel(x, y))
+            .unwrap_or(self.width())
+    }
+}
+
+/// Values of a row that [`first_above`] compares a vector at a time.
+pub trait RowValue: Copy + PartialOrd {
+    /// The position of the first value of `row` above `threshold`.
+    fn first_above(row: &[Self], threshold: Self) -> Option<usize>;
+}
+
+/// Implements [`RowValue`] for `$value` with the vectors `$vector` of `wide`, `$lanes` values each: one compare
+/// per vector, and a search within the first vector that holds a value above the threshold. `wide` compiles the
+/// vectors to the instructions that the target enables (two vectors of 128 bits without AVX2, NEON on aarch64).
+macro_rules! row_value {
+    ($value:ty, $vector:ty, $lanes:literal) => {
+        impl RowValue for $value {
+            fn first_above(row: &[Self], threshold: Self) -> Option<usize> {
+                let limit = <$vector>::splat(threshold);
+                let (vectors, rest) = row.as_chunks::<$lanes>();
+                let first_in = |values: &[Self]| values.iter().position(|&value| value > threshold);
+                for (index, values) in vectors.iter().enumerate() {
+                    if <$vector>::from(*values).simd_gt(limit).any() {
+                        return first_in(values).map(|position| index * $lanes + position);
+                    }
+                }
+                first_in(rest).map(|position| vectors.len() * $lanes + position)
+            }
+        }
+    };
+}
+
+row_value!(u8, wide::u8x32, 32);
+row_value!(u16, wide::u16x16, 16);
+
+/// The position of the first value of `row` above `threshold`, for an [`Image::next_pixel`] of a row in memory.
+pub fn first_above<T: RowValue>(row: &[T], threshold: T) -> Option<usize> {
+    T::first_above(row, threshold)
 }
 
 #[derive(PartialEq, Eq)]
@@ -115,7 +161,21 @@ impl<Img: Image, Pixels: PixelFolder<Img>> LutzState<Img, Pixels> {
         for y in 0..=self.img.height() {
             self.ps = PS::Complete;
             self.cs = CS::NonObject;
-            for x in 0..=width {
+            let mut x = 0;
+            while x <= width {
+                if self.cs == CS::NonObject {
+                    // Outside of a segment, a pixel without a pixel of the image and without a marker changes
+                    // nothing, so the scan jumps to the next pixel of the image or the next marker.
+                    let next_pixel = if y == self.img.height() {
+                        width
+                    } else {
+                        self.img.next_pixel(x, y).min(width)
+                    };
+                    x = self.marker[x as usize..next_pixel as usize]
+                        .iter()
+                        .position(Option::is_some)
+                        .map_or(next_pixel, |position| x + position as u32);
+                }
                 let newmarker = self.marker[x as usize].take();
                 if x != self.img.width() && y != self.img.height() && self.img.has_pixel(x, y) {
                     // Current pixel is part of an object.
@@ -142,6 +202,7 @@ impl<Img: Image, Pixels: PixelFolder<Img>> LutzState<Img, Pixels> {
                         self.end_segment(x);
                     }
                 }
+                x += 1;
             }
         }
     }
@@ -294,4 +355,138 @@ fn test_cshape() {
     };
     let blobs = lutz::<_, Vec<_>>(image).collect::<Vec<_>>();
     assert_eq!(1, blobs.len(), "Expected 1 blob, got {blobs:#?}");
+}
+
+#[test]
+fn first_above_finds_the_first_value_above_the_threshold() {
+    fn check<T: RowValue + From<u8> + std::fmt::Debug>(length: usize) {
+        for first in (0..length).chain([length]) {
+            let row = (0..length)
+                .map(|index| {
+                    T::from(if index == first {
+                        200
+                    } else {
+                        100 + (index % 7) as u8
+                    })
+                })
+                .collect::<Vec<_>>();
+            // Values up to 106 lie below the threshold; the one at `first` is above it.
+            let expected = (first < length).then_some(first);
+            assert_eq!(
+                first_above(&row, T::from(150)),
+                expected,
+                "length {length}, first {first}"
+            );
+            assert_eq!(first_above(&row, T::from(250)), None, "length {length}");
+        }
+    }
+    for length in [0, 1, 15, 16, 17, 31, 32, 33, 100] {
+        check::<u8>(length);
+        check::<u16>(length);
+    }
+}
+
+#[test]
+fn jumps_over_empty_pixels_find_the_objects_of_a_scan_of_every_pixel() {
+    /// How the image tells the scan where its next pixel is.
+    #[derive(Clone, Copy)]
+    enum Next {
+        /// At the column asked about, so the scan visits every pixel.
+        Every,
+        /// By `has_pixel`, the default of the trait.
+        Default,
+        /// By [`first_above`] over the row.
+        Blocks,
+    }
+
+    struct SampleImage<'a> {
+        values: &'a [u16],
+        width: u32,
+        next: Next,
+    }
+
+    impl Image for SampleImage<'_> {
+        fn width(&self) -> u32 {
+            self.width
+        }
+
+        fn height(&self) -> u32 {
+            self.values.len() as u32 / self.width
+        }
+
+        fn has_pixel(&self, x: u32, y: u32) -> bool {
+            self.values[(y * self.width + x) as usize] > 100
+        }
+
+        fn next_pixel(&self, x: u32, y: u32) -> u32 {
+            match self.next {
+                Next::Every => x,
+                Next::Default => (x..self.width)
+                    .find(|&x| self.has_pixel(x, y))
+                    .unwrap_or(self.width),
+                Next::Blocks => {
+                    let row = &self.values[(y * self.width) as usize..][..self.width as usize];
+                    first_above(&row[x as usize..], 100)
+                        .map_or(self.width, |position| x + position as u32)
+                }
+            }
+        }
+    }
+
+    // A linear congruential generator (Knuth's MMIX constants), so the images are the same in every run.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |below: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 11) % below
+    };
+    // Widths around the block of the scan, and images from nearly empty to nearly full.
+    for (width, height, share) in [
+        (1, 7, 50),
+        (31, 9, 5),
+        (32, 8, 30),
+        (33, 11, 60),
+        (100, 40, 2),
+        (257, 13, 90),
+    ] {
+        let values = (0..width * height)
+            .map(|_| {
+                if next(100) < share {
+                    200
+                } else {
+                    next(100) as u16
+                }
+            })
+            .collect::<Vec<_>>();
+        let objects = |next: Next| {
+            let image = SampleImage {
+                values: &values,
+                width: width as u32,
+                next,
+            };
+            let mut objects = lutz::<_, Vec<Pixel>>(image)
+                .map(|mut pixels| {
+                    pixels.sort_by_key(|pixel| (pixel.y, pixel.x));
+                    pixels
+                        .iter()
+                        .map(|pixel| (pixel.y, pixel.x))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            objects.sort();
+            objects
+        };
+        let every = objects(Next::Every);
+        assert_eq!(
+            objects(Next::Default),
+            every,
+            "{width} by {height}, {share}% set"
+        );
+        assert_eq!(
+            objects(Next::Blocks),
+            every,
+            "{width} by {height}, {share}% set"
+        );
+    }
 }
